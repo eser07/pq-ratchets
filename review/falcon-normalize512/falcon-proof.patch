@@ -1,0 +1,320 @@
+diff --git a/ratchet/evm_miter.py b/ratchet/evm_miter.py
+--- a/ratchet/evm_miter.py
++++ b/ratchet/evm_miter.py
+@@ -619,6 +619,13 @@
+                     and prove_partitioned_outputs(r, c)):
+                 pairs['bv'] += 1
+                 continue
++            if (target_id == 'ethfalcon-normalize512-evm' and not shared.sym_hashes
++                    and not axioms and r.ok and c.ok and len(ref) <= 8 and len(cand) <= 8
++                    and sum(o.ok for o in ref) == sum(o.ok for o in cand) == 1):
++                from ratchet.partition_falcon import prove_partitioned_outputs as falcon_proof
++                if falcon_proof(r, c, shared.calldata):
++                    pairs['falcon_partition'] = 1
++                    continue
+             paths = axioms + list(r.path) + list(c.path)
+             formulas = paths + [mm]
+             # 0. a conjunct subset that is unsat proves the pair unsat: try the independence
+diff --git a/ratchet/partition_falcon.py b/ratchet/partition_falcon.py
+new file mode 100644
+--- /dev/null
++++ b/ratchet/partition_falcon.py
+@@ -0,0 +1,172 @@
++"""Proposed, independent success-pair lemma for ethfalcon-normalize512-evm.
++
++All checks are sufficient conditions. Unsupported expressions and solver
++unknowns must fall back to the stock decision. No accepted artifact hashes
++or precomputed answers. The tactic consumes the *actual* symbolic outcomes.
++"""
++from collections import Counter
++import z3 as z
++from ratchet import symbolic_evm as evm
++
++C = 6144
++Q = 2*C+1
++BOUND = 34034726
++CAP = 1024*C*C
++R = 1 << 128
++MOD = R**2
++UNIT = (MOD-1)//65535
++EVEN = 65535*((MOD-1)//((1<<32)-1))
++simp = evm.simp
++
++class Unsupported(Exception):
++    pass
++
++def require(condition, description):
++    if not condition:
++        raise Unsupported(description)
++
++def prove(condition, logic='QF_BV'):
++    solver = z.SolverFor(logic)
++    solver.set(timeout=30000, rlimit=20_000_000)
++    solver.add(z.Not(condition))
++    require(solver.check() == z.unsat, 'unproved obligation: '+logic)
++
++def reference_terms(a, b, h):
++    def lanes(x):
++        return [simp(z.ZeroExt(240,z.Extract(i+15,i,x))) for i in range(0,256,16)]
++    def square(x, second):
++        g = simp(evm.flag(z.UGT(x,C)))
++        t = simp(evm.s_mul(x,simp(evm.ONE-g)))
++        d = simp(Q-x)
++        y = simp(t+simp(evm.s_mul(g,d))) if second else simp(simp(evm.s_mul(d,g))+t)
++        return simp(evm.s_mul(y,y))
++    first = [simp(evm.s_addmod(v,simp(Q-u),evm.bv(Q))) for u,v in zip(lanes(a),lanes(h))]
++    return [square(x,False) for x in first]+[square(x,True) for x in lanes(b)]
++
++def shr(x, shift):
++    return simp(z.LShR(x,shift))
++
++def reduce_word(x, twice):
++    def flag(k):
++        return shr(simp(simp(x+(32768-k)*UNIT) & (32768*UNIT)),15)
++    n = flag(Q)
++    if twice:
++        n = simp(flag(2*Q)+n)
++    return simp(simp(-Q*n)+x)
++
++def reverse_pairs(x, rotate):
++    for k in (32,64):
++        mask = (MOD-1)//((1<<k)+1)
++        x = simp(simp(shr(x,k)&mask) | simp(simp(x&mask)<<k))
++    if rotate:
++        return simp(evm.s_mulmod(evm.bv(R),x,evm.bv(MOD-1)))
++    return simp(shr(x,128) | simp(x<<128))
++
++def packed_term(a,b,h,rotate):
++    def half(v,shift):
++        return simp((shr(v,shift) if shift else v)&EVEN)
++    d = reduce_word(simp(simp(h+(Q+C)*UNIT)-a),True)
++    t = reduce_word(simp(b+C*UNIT),False)
++    products = []
++    for x in (d,t):
++        y = reverse_pairs(simp((Q-1)*UNIT-x),rotate)
++        for k in (0,16):
++            products.append(simp(half(y,k)*half(x,k)))
++    return shr(simp(sum(products)),224)
++
++def arithmetic():
++    # At every possible a,h,b in [0,Q), h+Q+C and b+C fit in
++    # 16 bits, and subtracting a never borrows from the next lane.
++    require(2*Q+C-1 < 65536 and C+1 > 0, 'input bound')
++    for shift, lo, n in ((Q+C,1-Q,2),(C,0,1)):
++        for v in range(lo,Q):
++            x = shift+v
++            bits = [x+32768-j*Q for j in range(1,n+1)]
++            require(all(0<=y<65536 for y in bits),'threshold overflow')
++            correction = Q*sum(y >> 15 for y in bits)
++            require(0<=correction<=x<65536,'carry or borrow')
++            u = x-correction
++            r = v%Q
++            centered = Q-r if r>C else r
++            require(0<=u<Q and u*(Q-1-u)==C*C-centered**2,'reduction')
++    # Before MULMOD, the word is a permutation of 16 reflected lanes,
++    # each <= Q-1. It cannot be all ones. The rotation remainder is unique.
++    require((Q-1)*UNIT < MOD-1,'MULMOD exceptional case')
++    hi,lo = z.FreshInt(), z.FreshInt()
++    x = hi*R+lo
++    swapped = lo*R+hi
++    prove(z.Implies(z.And(0<=hi,hi<R,0<=lo,lo<R,x<MOD-1),
++                    z.And(x*R==hi*(MOD-1)+swapped,0<=swapped,swapped<MOD-1)), 'QF_LIA')
++    # The shifts and masks preserve bitwise unions. One-hot inputs suffice
++    # to check the full permutation and both complementary lane projections.
++    for i in range(256):
++        x = 1<<i
++        for k in (32,64):
++            mask = (MOD-1)//((1<<k)+1)
++            x = ((x>>k)&mask)|((x&mask)<<k)
++        x = ((x<<128)%MOD)|(x>>128)
++        j,off = divmod(i,32)
++        require(x==1<<(32*(7-j)+off),'reversal')
++        for p in (0,16):
++            require(((x>>p)&EVEN)==(1<<(32*(7-j)+off%16) if off//16==p//16 else 0),'projection')
++    # In each radix-2^32 convolution term (i,j) lands at i+7-j.
++    # Digit 7 contains only self-products. Every lower digit is carry-free
++    # even across four accumulated products. Higher digits are discarded.
++    bounds = [0]*15
++    for i in range(8):
++        for j in range(8):
++            bounds[i+7-j] += 4*(C*C if i==j else (Q-1)**2)
++    require(max(bounds)<2**32 and bounds[7]==32*C*C,'diagonal overflow')
++    require(32*bounds[7]==CAP<MOD and BOUND<CAP,'total overflow')
++    n=z.FreshInt()
++    prove(z.Implies(z.And(n>=0,n<=CAP),(n<=BOUND)==(CAP-n>=CAP-BOUND)),'QF_LIA')
++
++def total(outcome, count):
++    require(outcome.ok and len(outcome.ret)==32,'not a word')
++    expr = evm.chunk_terms(outcome.ret)[0][1]
++    todo,seen = [expr],set()
++    while todo:
++        u=todo.pop()
++        require(z.is_expr(u),'constant output')
++        if u.get_id() in seen:
++            continue
++        seen.add(u.get_id())
++        require(len(seen)<120000,'expression budget')
++        if z.is_app_of(u,z.Z3_OP_BADD) and u.size()==256 and u.num_args()==count:
++            return expr,u
++        todo.extend(u.children())
++    raise Unsupported('no complete sum')
++
++def same_terms(expr,expected):
++    return Counter(x.get_id() for x in expr.children())==Counter(x.get_id() for x in expected)
++
++def discharge(ref,cand,calldata):
++    rx,rs = total(ref,1024)
++    cx,cs = total(cand,32)
++    def word(p):
++        return z.Concat([calldata.var(p+i) for i in range(32)])
++    triples = [(word(p),word(p+1024),word(p+2048)) for p in range(4,1028,32)]
++    expected = [t for a,b,h in triples for t in reference_terms(a,b,h)]
++    require(same_terms(rs,expected),'reference expression')
++    require(any(same_terms(cs,[packed_term(a,b,h,k) for a,b,h in triples])
++                for k in (True,False)),'candidate expression')
++    def valid(w):
++        return z.And([z.ULT(z.Extract(i+15,i,w),Q) for i in range(0,256,16)])
++    good = z.And([valid(w) for a,b,h in triples for w in (a,h)])
++    sig = z.And([valid(b) for a,b,h in triples])
++    # Success implies canonical first and third inputs. For an invalid
++    # second input, both outputs must be zero for every possible total.
++    abi = z.And(z.UGE(calldata.size32,3076),z.Extract(255,224,word(0))==0x254db0af)
++    for side in (ref,cand):
++        prove(z.And(*side.path)==z.And(abi,good))
++    w = z.FreshConst(z.BitVecSort(256),'arbitrary_norm')
++    for output,acc,accept in ((rx,rs,z.ULE(w,BOUND)),(cx,cs,z.UGE(w,CAP-BOUND))):
++        prove(z.substitute(output,(acc,w))==z.If(z.And(sig,accept),evm.ONE,evm.ZERO))
++    arithmetic()
++
++def prove_partitioned_outputs(ref,cand,calldata):
++    try:
++        discharge(ref,cand,calldata)
++    except (Unsupported,z.Z3Exception,RecursionError):
++        return False
++    return True
+diff --git a/tests/test_partition_falcon.py b/tests/test_partition_falcon.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_partition_falcon.py
+@@ -0,0 +1,87 @@
++"""Positive cases and soundness regressions for the proposed Falcon proof."""
++from pathlib import Path
++from copy import copy
++import json, sys, hashlib
++import z3 as z
++from ratchet import evm_miter as m, symbolic_evm as s, partition_falcon as f
++
++def test_falcon_partition():
++    if not __debug__:
++        raise RuntimeError("Run with assertions enabled")
++    target='ethfalcon-normalize512-evm'
++    data=m.load_target(target)
++    limits=m.target_limits(data['target'])
++    inputs=s.Shared(s.Calldata())
++    fixtures=Path(__file__).parent/'falcon_vectors'
++    def returning(code):
++        outcomes=s.execute(code,inputs,'regression',limits)
++        [ok]=[o for o in outcomes if o.ok]
++        return ok
++    def candidate(name):
++        doc=json.loads((fixtures/(name+'.json')).read_text())
++        tid,code=m.parse_artifact(doc)
++        assert tid==target
++        return code
++    r=returning(data['reference'])
++    first=candidate('rotate')
++    c=returning(first)
++    def accepted(out):
++        return f.prove_partitioned_outputs(r,out,inputs.calldata)
++    assert accepted(c) and accepted(returning(candidate('quick')))
++    print('Two independent compiled candidates proved.',flush=True)
++    # Either a zero output (invalid s2) or a true output must still obey
++    # all guards, even if the norm terms themselves have the right shape.
++    def with_term(x):
++        out=copy(c)
++        out.ret=[(x,i) for i in range(32)]
++        return out
++    expr,total=f.total(c,32)
++    terms=total.children()
++    mutants={
++        'omit one summand':z.substitute(expr,(total,z.Sum(terms[1:]))),
++        'duplicate instead of last':z.substitute(expr,(total,z.Sum(terms[:-1]+[terms[0]]))),
++        'constant in sum':z.substitute(expr,(total,z.Sum(terms[:-1]+[s.ONE]))),
++        'ignore s2 range':z.If(z.UGE(total,f.CAP-f.BOUND),s.ONE,s.ZERO),
++        'invert output':expr ^ s.ONE,
++        'extra data dependency':expr ^ z.ZeroExt(248,inputs.calldata.var(4000)),
++        'always false':s.ZERO,
++    }
++    for name,term in mutants.items():
++        assert not accepted(with_term(term)),name
++    bad=copy(c)
++    bad.path=[]
++    assert not accepted(bad)
++    bad=copy(c)
++    bad.ret=c.ret[:-1]
++    assert not accepted(bad)
++    # Real compiled runtime mutation: make the threshold one stricter.
++    # A norm of 34,034,726 is attained by an explicit four-square vector.
++    old=bytes.fromhex('6408fdf8abda')
++    assert first.count(old)==1
++    stricter=first.replace(old,bytes.fromhex('6408fdf8abdb'))
++    assert not accepted(returning(stricter))
++    from math import isqrt
++    for a in range(isqrt(f.BOUND),0,-1):
++        rem=f.BOUND-a*a
++        for b in range(isqrt(rem)+1):
++            for k in range(isqrt(rem-b*b)+1):
++                e=isqrt(rem-b*b-k*k)
++                if a*a+b*b+k*k+e*e!=f.BOUND:
++                    continue
++                coeffs=[a,b,k,e]
++                calldata=bytearray(bytes.fromhex('254db0af')+bytes(3072))
++                for i,value in enumerate(coeffs):
++                    p=1028+30-2*i
++                    calldata[p:p+2]=value.to_bytes(2,'big')
++                def output(code):
++                    ok,ret,_,_=s.run_concrete(code,bytes(calldata),limits)
++                    assert ok
++                    return int.from_bytes(ret,'big')
++                assert [output(x) for x in (data['reference'],first,stricter)]==[1,1,0]
++                print(json.dumps(dict(negative_checks=len(mutants)+3,coefficients=coeffs,
++                    norm=f.BOUND,returns=[1,1,0],candidate=hashlib.sha256(first).hexdigest())),flush=True)
++                return
++    raise AssertionError('Missing threshold witness')
++
++if __name__=='__main__':
++    test_falcon_partition()
+diff --git a/tests/falcon_vectors/rotate.json b/tests/falcon_vectors/rotate.json
+new file mode 100644
+--- /dev/null
++++ b/tests/falcon_vectors/rotate.json
+@@ -0,0 +1,12 @@
++{
++  "format": "evm-equivalence-v1",
++  "target": "ethfalcon-normalize512-evm",
++  "bytecode": "0x610c0436105f3560e01c63254db0af18176103ca577f4801480148014801480148014801480148014801480148014801480148014801613000197f18001800180018001800180018001800180018001800180018001800180018007dffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff7bffffffff00000000ffffffff00000000ffffffff00000000ffffffff77ffffffffffffffff0000000000000000ffffffffffffffff7f4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff7f800080008000800080008000800080008000800080008000800080008000800085800181838001035f5f60045f6101e4565b6020820335826107e0013581808b011781808c011717861795508f01038089018816600f1c8187018916600f1c018e02015f19818803808d1660201b9060201c8d1617808c1660401b9060401c8c161770010000000000000000000000000000000009818d16818e16029160101c8d169060101c8d160201826103e0013580808b0117851794508d01808a018916600f1c8f02015f19818903808e1660201b9060201c8e1617808d1660401b9060401c8d161770010000000000000000000000000000000009818e16818f16029160101c8e169060101c8e1602010160e01c015b813582610800013581808b011781808c011717861795508f01038089018816600f1c8187018916600f1c018e02015f19818803808d1660201b9060201c8d1617808c1660401b9060401c8c161770010000000000000000000000000000000009818d16818e16029160101c8d169060101c8d16020182610400013580808b0117851794508d01808a018916600f1c8f02015f19818903808e1660201b9060201c8e1617808d1660401b9060401c8d161770010000000000000000000000000000000009818e16818f16029160101c8e169060101c8e1602010160e01c01816020013582610820013581808b011781808c011717861795508f01038089018816600f1c8187018916600f1c018e02015f19818803808d1660201b9060201c8d1617808c1660401b9060401c8c161770010000000000000000000000000000000009818d16818e16029160101c8d169060101c8d16020182610420013580808b0117851794508d01808a018916600f1c8f02015f19818903808e1660201b9060201c8e1617808d1660401b9060401c8d161770010000000000000000000000000000000009818e16818f16029160101c8e169060101c8e1602010160e01c0190606001906104248210610103578387166103ca576408fdf8abda811083881617155f5260205ff35b5f80fd",
++  "source": "// SPDX-License-Identifier: MIT\n// Copyright (C) 2026 ZKNOX (upstream normalization).\n// Packed difference and packed range flags adapted from phee24, pq-ratchets PR 199.\n// Reversed-lane convolution was previously proposed by klopp78 in pq-ratchets PR 192.\n// The complemented factor incorporates the linear correction into the same multiplication.\n// For canonical lanes the product coefficients are at most 8*12288^2 < 2^32.\n// Its middle coefficient sums x_i*(12288-x_i) for eight biased residues.\n// Subtracting it from 8*6144^2 is the centered square sum. Invalid inputs are\n// reported by the independent range flags after all compact words have been read.\n// Derived from MuncleUscles/pq-ratchets PR 207 (M1kuW1ll).\n// Parallel threshold reduction before deinterleaving, eser07 with Codex assistance.\n// For canonical input d=18433+h-a in [6145,30721] and t=6144+b in [6144,18432].\n// Add 32768-k per lane to test >=k. For canonical inputs no 16-bit lane overflows.\n// The two quotient bits of d are summed after shifting to prevent inter-lane carries.\n// MULMOD by 2^128 modulo 2^256-1 swaps the halves for canonical inputs.\n// Hand-scheduled EVM by eser07 with Codex assistance. Reverse paired words once.\n// Add four products before shifting. For degrees 0..6 each digit is at most 4*7*12288^2 < 2^32.\n// Degree 7 is at most 4*8*6144^2 < 2^32, since x_i*(12288-x_i) <= 6144^2.\nobject \"FalconNorm\" { code {\n  verbatim_0i_0o(hex\"610c0436105f3560e01c63254db0af18176103ca577f48014801480148014801\")\n  verbatim_0i_0o(hex\"48014801480148014801480148014801480148014801613000197f1800180018\")\n  verbatim_0i_0o(hex\"0018001800180018001800180018001800180018001800180018007dffff0000\")\n  verbatim_0i_0o(hex\"ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff7bffffffff00\")\n  verbatim_0i_0o(hex\"000000ffffffff00000000ffffffff00000000ffffffff77ffffffffffffffff\")\n  verbatim_0i_0o(hex\"0000000000000000ffffffffffffffff7f4fff4fff4fff4fff4fff4fff4fff4f\")\n  verbatim_0i_0o(hex\"ff4fff4fff4fff4fff4fff4fff4fff4fff7f8000800080008000800080008000\")\n  verbatim_0i_0o(hex\"80008000800080008000800080008000800085800181838001035f5f60045f61\")\n  verbatim_0i_0o(hex\"01e4565b6020820335826107e0013581808b011781808c011717861795508f01\")\n  verbatim_0i_0o(hex\"038089018816600f1c8187018916600f1c018e02015f19818803808d1660201b\")\n  verbatim_0i_0o(hex\"9060201c8d1617808c1660401b9060401c8c1617700100000000000000000000\")\n  verbatim_0i_0o(hex\"00000000000009818d16818e16029160101c8d169060101c8d160201826103e0\")\n  verbatim_0i_0o(hex\"013580808b0117851794508d01808a018916600f1c8f02015f19818903808e16\")\n  verbatim_0i_0o(hex\"60201b9060201c8e1617808d1660401b9060401c8d1617700100000000000000\")\n  verbatim_0i_0o(hex\"00000000000000000009818e16818f16029160101c8e169060101c8e16020101\")\n  verbatim_0i_0o(hex\"60e01c015b813582610800013581808b011781808c011717861795508f010380\")\n  verbatim_0i_0o(hex\"89018816600f1c8187018916600f1c018e02015f19818803808d1660201b9060\")\n  verbatim_0i_0o(hex\"201c8d1617808c1660401b9060401c8c16177001000000000000000000000000\")\n  verbatim_0i_0o(hex\"0000000009818d16818e16029160101c8d169060101c8d160201826104000135\")\n  verbatim_0i_0o(hex\"80808b0117851794508d01808a018916600f1c8f02015f19818903808e166020\")\n  verbatim_0i_0o(hex\"1b9060201c8e1617808d1660401b9060401c8d16177001000000000000000000\")\n  verbatim_0i_0o(hex\"0000000000000009818e16818f16029160101c8e169060101c8e1602010160e0\")\n  verbatim_0i_0o(hex\"1c01816020013582610820013581808b011781808c011717861795508f010380\")\n  verbatim_0i_0o(hex\"89018816600f1c8187018916600f1c018e02015f19818803808d1660201b9060\")\n  verbatim_0i_0o(hex\"201c8d1617808c1660401b9060401c8c16177001000000000000000000000000\")\n  verbatim_0i_0o(hex\"0000000009818d16818e16029160101c8d169060101c8d160201826104200135\")\n  verbatim_0i_0o(hex\"80808b0117851794508d01808a018916600f1c8f02015f19818903808e166020\")\n  verbatim_0i_0o(hex\"1b9060201c8e1617808d1660401b9060401c8d16177001000000000000000000\")\n  verbatim_0i_0o(hex\"0000000000000009818e16818f16029160101c8e169060101c8e1602010160e0\")\n  verbatim_0i_0o(hex\"1c0190606001906104248210610103578387166103ca576408fdf8abda811083\")\n  verbatim_0i_0o(hex\"881617155f5260205ff35b5f80fd\")\n} }\n",
++  "compiler": {
++    "language": "Yul",
++    "optimize": false,
++    "optimize_runs": 200,
++    "via_ir": false
++  }
++}
+diff --git a/tests/falcon_vectors/quick.json b/tests/falcon_vectors/quick.json
+new file mode 100644
+--- /dev/null
++++ b/tests/falcon_vectors/quick.json
+@@ -0,0 +1,12 @@
++{
++  "format": "evm-equivalence-v1",
++  "target": "ethfalcon-normalize512-evm",
++  "bytecode": "0x610c0436105f3560e01c63254db0af18176103bc577f4801480148014801480148014801480148014801480148014801480148014801613000197f18001800180018001800180018001800180018001800180018001800180018007f1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe7dffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff7bffffffff00000000ffffffff00000000ffffffff00000000ffffffff77ffffffffffffffff0000000000000000ffffffffffffffff7f4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff4fff7f80008000800080008000800080008000800080008000800080008000800080007f30003000300030003000300030003000300030003000300030003000300030005f5f60045f610206565b6020820335826107e0013581808a011781808b011717861795508f01038088018716600f1c818d018816600f1c018e0201808603808b1660201b9060201c8b1617808a1660401b9060401c8a16178060801b9060801c17818c16818d16029160101c8c169060101c8c160201826103e0013580808a0117851794508d018089018816600f1c8f0201808703808c1660201b9060201c8c1617808b1660401b9060401c8b16178060801b9060801c17818d16818e16029160101c8d169060101c8d1602010160e01c015b813582610800013581808a011781808b011717861795508f01038088018716600f1c818d018816600f1c018e0201808603808b1660201b9060201c8b1617808a1660401b9060401c8a16178060801b9060801c17818c16818d16029160101c8c169060101c8c16020182610400013580808a0117851794508d018089018816600f1c8f0201808703808c1660201b9060201c8c1617808b1660401b9060401c8b16178060801b9060801c17818d16818e16029160101c8d169060101c8d1602010160e01c01816020013582610820013581808a011781808b011717861795508f01038088018716600f1c818d018816600f1c018e0201808603808b1660201b9060201c8b1617808a1660401b9060401c8a16178060801b9060801c17818c16818d16029160101c8c169060101c8c16020182610420013580808a0117851794508d018089018816600f1c8f0201808703808c1660201b9060201c8c1617808b1660401b9060401c8b16178060801b9060801c17818d16818e16029160101c8d169060101c8d1602010160e01c019060600190610424821061013d578386166103bc576408fdf8abda811083871617155f5260205ff35b5f80fd",
++  "source": "// SPDX-License-Identifier: MIT\n// Copyright (C) 2026 ZKNOX (upstream normalization).\n// Packed difference and packed range flags adapted from phee24, pq-ratchets PR 199.\n// Reversed-lane convolution was previously proposed by klopp78 in pq-ratchets PR 192.\n// The complemented factor incorporates the linear correction into the same multiplication.\n// For canonical lanes the product coefficients are at most 8*12288^2 < 2^32.\n// Its middle coefficient sums x_i*(12288-x_i) for eight biased residues.\n// Subtracting it from 8*6144^2 is the centered square sum. Invalid inputs are\n// reported by the independent range flags after all compact words have been read.\n// Derived from MuncleUscles/pq-ratchets PR 207 (M1kuW1ll).\n// Parallel threshold reduction before deinterleaving, eser07 with Codex assistance.\n// For canonical input d=18433+h-a in [6145,30721] and t=6144+b in [6144,18432].\n// Add 32768-k per lane to test >=k. For canonical inputs no 16-bit lane overflows.\n// The two quotient bits of d are summed after shifting to prevent inter-lane carries.\n// Hand-scheduled EVM by eser07 with Codex assistance. Reverse paired words once.\n// Add four products before shifting. For degrees 0..6 each digit is at most 4*7*12288^2 < 2^32.\n// Degree 7 is at most 4*8*6144^2 < 2^32, since x_i*(12288-x_i) <= 6144^2.\nobject \"FalconNorm\" { code {\n  verbatim_0i_0o(hex\"610c0436105f3560e01c63254db0af18176103bc577f48014801480148014801\")\n  verbatim_0i_0o(hex\"48014801480148014801480148014801480148014801613000197f1800180018\")\n  verbatim_0i_0o(hex\"0018001800180018001800180018001800180018001800180018007f1ffe1ffe\")\n  verbatim_0i_0o(hex\"1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe1ffe7dffff00\")\n  verbatim_0i_0o(hex\"00ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff7bffffffff\")\n  verbatim_0i_0o(hex\"00000000ffffffff00000000ffffffff00000000ffffffff77ffffffffffffff\")\n  verbatim_0i_0o(hex\"ff0000000000000000ffffffffffffffff7f4fff4fff4fff4fff4fff4fff4fff\")\n  verbatim_0i_0o(hex\"4fff4fff4fff4fff4fff4fff4fff4fff4fff7f80008000800080008000800080\")\n  verbatim_0i_0o(hex\"008000800080008000800080008000800080007f300030003000300030003000\")\n  verbatim_0i_0o(hex\"30003000300030003000300030003000300030005f5f60045f610206565b6020\")\n  verbatim_0i_0o(hex\"820335826107e0013581808a011781808b011717861795508f01038088018716\")\n  verbatim_0i_0o(hex\"600f1c818d018816600f1c018e0201808603808b1660201b9060201c8b161780\")\n  verbatim_0i_0o(hex\"8a1660401b9060401c8a16178060801b9060801c17818c16818d16029160101c\")\n  verbatim_0i_0o(hex\"8c169060101c8c160201826103e0013580808a0117851794508d018089018816\")\n  verbatim_0i_0o(hex\"600f1c8f0201808703808c1660201b9060201c8c1617808b1660401b9060401c\")\n  verbatim_0i_0o(hex\"8b16178060801b9060801c17818d16818e16029160101c8d169060101c8d1602\")\n  verbatim_0i_0o(hex\"010160e01c015b813582610800013581808a011781808b011717861795508f01\")\n  verbatim_0i_0o(hex\"038088018716600f1c818d018816600f1c018e0201808603808b1660201b9060\")\n  verbatim_0i_0o(hex\"201c8b1617808a1660401b9060401c8a16178060801b9060801c17818c16818d\")\n  verbatim_0i_0o(hex\"16029160101c8c169060101c8c16020182610400013580808a0117851794508d\")\n  verbatim_0i_0o(hex\"018089018816600f1c8f0201808703808c1660201b9060201c8c1617808b1660\")\n  verbatim_0i_0o(hex\"401b9060401c8b16178060801b9060801c17818d16818e16029160101c8d1690\")\n  verbatim_0i_0o(hex\"60101c8d1602010160e01c01816020013582610820013581808a011781808b01\")\n  verbatim_0i_0o(hex\"1717861795508f01038088018716600f1c818d018816600f1c018e0201808603\")\n  verbatim_0i_0o(hex\"808b1660201b9060201c8b1617808a1660401b9060401c8a16178060801b9060\")\n  verbatim_0i_0o(hex\"801c17818c16818d16029160101c8c169060101c8c1602018261042001358080\")\n  verbatim_0i_0o(hex\"8a0117851794508d018089018816600f1c8f0201808703808c1660201b906020\")\n  verbatim_0i_0o(hex\"1c8c1617808b1660401b9060401c8b16178060801b9060801c17818d16818e16\")\n  verbatim_0i_0o(hex\"029160101c8d169060101c8d1602010160e01c01906060019061042482106101\")\n  verbatim_0i_0o(hex\"3d578386166103bc576408fdf8abda811083871617155f5260205ff35b5f80fd\")\n} }\n",
++  "compiler": {
++    "language": "Yul",
++    "optimize": false,
++    "optimize_runs": 200,
++    "via_ir": false
++  }
++}

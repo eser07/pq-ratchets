@@ -1,0 +1,156 @@
+{
+  "production_verified": false,
+  "stock_rotate": {
+    "error": "RatchetError: Z3 returned unknown on a path pair (return / return); not judged",
+    "result": "fail"
+  },
+  "solver_diagnostic": [
+    {
+      "seconds": 10.84,
+      "peakMiB": 347,
+      "candidate": "6748a99a85f33454dac023bf2aac4f14678d79962a067566ccde87c990e0f9f5",
+      "ref": "ee5bf43e8be8b0cb35d748a9b9d5fe4d48fdf477afb30b81e9d52209a3d945ef",
+      "gas": 17300,
+      "wide": true,
+      "blastable": false,
+      "blastable_reference": false,
+      "blastable_candidate": false
+    },
+    {
+      "seconds": 104.57,
+      "peakMiB": 677,
+      "stage": "int",
+      "rlimit": 50000000,
+      "wall_ms": 60000,
+      "result": "unknown",
+      "reason": "timeout"
+    },
+    {
+      "seconds": 164.73,
+      "peakMiB": 2082,
+      "stage": "QF_BV",
+      "rlimit": 5000000,
+      "wall_ms": 60000,
+      "result": "unknown",
+      "reason": "timeout"
+    }
+  ],
+  "local_proposal": {
+    "kind": "LOCAL PROPOSAL ONLY",
+    "production_verified": false,
+    "standard_pass": false,
+    "modified_checker": true,
+    "independent_equivalence": true,
+    "bytecode_sha256": "6748a99a85f33454dac023bf2aac4f14678d79962a067566ccde87c990e0f9f5",
+    "reference_hash": "99c5dfc041b2722d803f5b09a537da8b41e31314556b12ce9bc8b03cded1593c",
+    "gas": 17300,
+    "reference_gas": 301812,
+    "pairs": {
+      "bv": 7,
+      "int": 0,
+      "skipped": 10,
+      "refined": 0,
+      "falcon_partition": 1
+    },
+    "candidate_paths": 3,
+    "reference_paths": 6,
+    "witness_sha256": "e1d85f879705b8002f60ba43e86f40d79289c1cfc62ade10fb6a052fca8ba6f9",
+    "witness_revm_gas": 17300,
+    "reference_revm_gas": 301812,
+    "witness_bytes": 3076,
+    "source": {
+      "solc": "0.8.37+commit.f401782d",
+      "language": "Yul",
+      "source_sha256": "10a50c87f26d5c099a9c58918ec163c842fae410d7e77c2c236feefadd1752dc",
+      "cli": [
+        "solc",
+        "--strict-assembly",
+        "--evm-version",
+        "prague",
+        "--bin"
+      ],
+      "spdx": "MIT"
+    },
+    "anvil": "anvil Version: 1.7.1"
+  },
+  "negative_controls": {
+    "negative_checks": 10,
+    "coefficients": [
+      5833,
+      0,
+      54,
+      89
+    ],
+    "norm": 34034726,
+    "returns": [
+      1,
+      1,
+      0
+    ],
+    "candidate": "6748a99a85f33454dac023bf2aac4f14678d79962a067566ccde87c990e0f9f5"
+  },
+  "independent_comparison": [
+    {
+      "seconds": 7.23,
+      "label": "reference",
+      "sha256": "ee5bf43e8be8b0cb35d748a9b9d5fe4d48fdf477afb30b81e9d52209a3d945ef",
+      "paths": 6,
+      "successful": 1,
+      "gas": 301812
+    },
+    {
+      "seconds": 13.76,
+      "label": "rotate",
+      "sha256": "6748a99a85f33454dac023bf2aac4f14678d79962a067566ccde87c990e0f9f5",
+      "paths": 3,
+      "successful": 1,
+      "gas": 17300
+    },
+    {
+      "seconds": 17,
+      "label": "rotate",
+      "independent_success_pair": "proved"
+    },
+    {
+      "seconds": 26.39,
+      "label": "rotate",
+      "independent_equivalence": true,
+      "platform_approval": false,
+      "solc": "0.8.37+commit.f401782d",
+      "gas": 17300,
+      "revm_gas": 17300,
+      "reference": 301812,
+      "anvil": "anvil Version: 1.7.1",
+      "bytecode_bytes": 974,
+      "witness_sha256": "e63bec9153592ffca5f77da2c088d5fc06d55825487706d48a36281df57b4875",
+      "witness_bytes": 3587
+    },
+    {
+      "seconds": 33.01,
+      "label": "quick",
+      "sha256": "d23ef341e462d5bda375a992d793eaf69965f4ffdf1cb750c9fe61e303e85f5a",
+      "paths": 3,
+      "successful": 1,
+      "gas": 17602
+    },
+    {
+      "seconds": 36.39,
+      "label": "quick",
+      "independent_success_pair": "proved"
+    },
+    {
+      "seconds": 45.9,
+      "label": "quick",
+      "independent_equivalence": true,
+      "platform_approval": false,
+      "solc": "0.8.37+commit.f401782d",
+      "gas": 17602,
+      "revm_gas": 17602,
+      "reference": 301812,
+      "anvil": "anvil Version: 1.7.1",
+      "bytecode_bytes": 960,
+      "witness_sha256": "e63bec9153592ffca5f77da2c088d5fc06d55825487706d48a36281df57b4875",
+      "witness_bytes": 3587
+    }
+  ]
+}
